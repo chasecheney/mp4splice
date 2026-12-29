@@ -34,3 +34,6 @@ gitpush.sh
 
 # --- Misc ---
 *.log
+
+# --- Claude Code handoff notes (local only) ---
+HANDOFF.md
