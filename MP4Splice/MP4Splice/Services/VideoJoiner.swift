@@ -12,10 +12,13 @@ enum VideoJoiner {
                      progress: @escaping @MainActor (Double) -> Void) async throws {
         guard !urls.isEmpty else { throw VideoError.noInputs }
 
-        if reencode {
-            try await joinReencoding(urls: urls, to: outputURL, settings: settings, progress: progress)
-        } else {
-            try await joinPassthrough(urls: urls, to: outputURL, progress: progress)
+        // The save panel has already confirmed replacing an existing file.
+        try await StagedOutput.write(to: [outputURL], replacingExisting: true) { staged in
+            if reencode {
+                try await joinReencoding(urls: urls, to: staged[0], settings: settings, progress: progress)
+            } else {
+                try await joinPassthrough(urls: urls, to: staged[0], progress: progress)
+            }
         }
     }
 
@@ -29,8 +32,8 @@ enum VideoJoiner {
             withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
             throw VideoError.compositionFailed
         }
-        let audioTrack = composition.addMutableTrack(
-            withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        // Created on demand: an empty audio track makes the export fail when no clip has audio.
+        var audioTrack: AVMutableCompositionTrack?
 
         var cursor = CMTime.zero
         for url in urls {
@@ -41,10 +44,12 @@ enum VideoJoiner {
             guard let sourceVideo = try await asset.loadTracks(withMediaType: .video).first else {
                 throw VideoError.noVideoTrack(url)
             }
-            try videoTrack.insertTimeRange(range, of: sourceVideo, at: cursor)
-            if let sourceAudio = try await asset.loadTracks(withMediaType: .audio).first, let audioTrack {
-                try audioTrack.insertTimeRange(range, of: sourceAudio, at: cursor)
+            if cursor == .zero {
+                // Keep the rotation of portrait/rotated clips (one track has one transform).
+                videoTrack.preferredTransform = try await sourceVideo.load(.preferredTransform)
             }
+            try videoTrack.insertTimeRange(range, of: sourceVideo, at: cursor)
+            try await insertAudio(of: asset, range: range, at: cursor, into: &audioTrack, composition: composition)
             cursor = cursor + duration
         }
 
@@ -52,7 +57,6 @@ enum VideoJoiner {
             asset: composition, presetName: AVAssetExportPresetPassthrough) else {
             throw VideoError.exportSessionUnavailable
         }
-        try? FileManager.default.removeItem(at: outputURL)
         session.outputURL = outputURL
         session.outputFileType = .mp4
         session.shouldOptimizeForNetworkUse = true
@@ -75,8 +79,7 @@ enum VideoJoiner {
         let renderSize = CGSize(width: canvasW, height: canvasH)
 
         let composition = AVMutableComposition()
-        let audioTrack = composition.addMutableTrack(
-            withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        var audioTrack: AVMutableCompositionTrack?
 
         var instructions: [AVMutableVideoCompositionInstruction] = []
         var cursor = CMTime.zero
@@ -96,9 +99,7 @@ enum VideoJoiner {
             }
             try compVideo.insertTimeRange(range, of: sourceVideo, at: cursor)
 
-            if let sourceAudio = try await asset.loadTracks(withMediaType: .audio).first, let audioTrack {
-                try audioTrack.insertTimeRange(range, of: sourceAudio, at: cursor)
-            }
+            try await insertAudio(of: asset, range: range, at: cursor, into: &audioTrack, composition: composition)
 
             let natural = try await sourceVideo.load(.naturalSize)
             let preferred = try await sourceVideo.load(.preferredTransform)
@@ -126,6 +127,22 @@ enum VideoJoiner {
             timeRange: nil, to: outputURL, settings: settings, progress: progress)
     }
 
+    /// Appends a clip's audio at `cursor`, creating the shared audio track the first time a
+    /// clip actually has audio. Clips without audio leave a silent gap.
+    private static func insertAudio(of asset: AVAsset,
+                                    range: CMTimeRange,
+                                    at cursor: CMTime,
+                                    into track: inout AVMutableCompositionTrack?,
+                                    composition: AVMutableComposition) async throws {
+        guard let source = try await asset.loadTracks(withMediaType: .audio).first else { return }
+        if track == nil {
+            track = composition.addMutableTrack(
+                withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        }
+        guard let track else { throw VideoError.compositionFailed }
+        try track.insertTimeRange(range, of: source, at: cursor)
+    }
+
     // MARK: - Geometry helpers
 
     /// Display size of a file's first video track with its preferred transform applied.
@@ -146,7 +163,9 @@ enum VideoJoiner {
                                      preferred: CGAffineTransform,
                                      into renderSize: CGSize,
                                      fill: Bool) -> CGAffineTransform {
-        let oriented = naturalSize.applying(preferred)
+        // Some files store a rotation without the offset that brings the picture back on screen,
+        // so measure where the rotated frame lands and move its corner to the origin.
+        let oriented = CGRect(origin: .zero, size: naturalSize).applying(preferred)
         let orientedSize = CGSize(width: abs(oriented.width), height: abs(oriented.height))
         guard orientedSize.width > 0, orientedSize.height > 0 else { return preferred }
 
@@ -159,6 +178,7 @@ enum VideoJoiner {
         let ty = (renderSize.height - scaledH) / 2
 
         return preferred
+            .concatenating(CGAffineTransform(translationX: -oriented.minX, y: -oriented.minY))
             .concatenating(CGAffineTransform(scaleX: scale, y: scale))
             .concatenating(CGAffineTransform(translationX: tx, y: ty))
     }

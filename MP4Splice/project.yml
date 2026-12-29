@@ -2,14 +2,14 @@
 #   brew install xcodegen && xcodegen generate
 name: MP4Splice
 options:
-  bundleIdPrefix: org.mp4splice
+  bundleIdPrefix: org.chasecheney
   deploymentTarget:
     macOS: "13.0"
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "1.0.1"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.0.2"
+    CURRENT_PROJECT_VERSION: "3"
     SWIFT_VERSION: "5.0"
 targets:
   MP4Splice:
@@ -19,7 +19,7 @@ targets:
       - MP4Splice
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.mp4splice.MP4Splice
+        PRODUCT_BUNDLE_IDENTIFIER: org.chasecheney.MP4Splice
         CODE_SIGN_ENTITLEMENTS: MP4Splice/MP4Splice.entitlements
         CODE_SIGN_STYLE: Automatic
         ENABLE_HARDENED_RUNTIME: YES

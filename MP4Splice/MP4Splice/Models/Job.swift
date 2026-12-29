@@ -13,7 +13,7 @@ final class Job: ObservableObject, Identifiable {
     let id = UUID()
     let name: String
     let kind: String          // "Join" or "Split"
-    let outputs: [URL]        // files to delete if the job is cancelled/discarded
+    let outputs: [URL]        // files the job creates when it succeeds
     let operation: Operation
 
     @Published var status: JobStatus = .pending

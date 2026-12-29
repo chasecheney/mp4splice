@@ -38,28 +38,13 @@ final class JobQueue: ObservableObject {
         Task { await processNext() }
     }
 
-    /// Output URLs already targeted by jobs in the queue.
-    private var reservedOutputs: Set<URL> { Set(jobs.flatMap { $0.outputs }) }
-
-    /// Returns a non-colliding output URL by appending " (n)" before the extension.
-    /// Always avoids other queued jobs; `avoidingDisk` also avoids existing files.
-    func uniqueOutputURL(_ desired: URL, avoidingDisk: Bool) -> URL {
-        let reserved = reservedOutputs
-        func taken(_ u: URL) -> Bool {
-            reserved.contains(u) || (avoidingDisk && FileManager.default.fileExists(atPath: u.path))
-        }
-        guard taken(desired) else { return desired }
-        let dir = desired.deletingLastPathComponent()
-        let stem = desired.deletingPathExtension().lastPathComponent
-        let ext = desired.pathExtension
-        var n = 2
-        while true {
-            let name = ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)"
-            let candidate = dir.appendingPathComponent(name)
-            if !taken(candidate) { return candidate }
-            n += 1
-        }
+    /// Output URLs that jobs still waiting or running will write.
+    private var reservedOutputs: Set<URL> {
+        Set(jobs.filter { !$0.isFinished }.flatMap { $0.outputs })
     }
+
+    /// Whether a waiting or running job is already going to write `url`.
+    func isReserved(_ url: URL) -> Bool { reservedOutputs.contains(url) }
 
     /// Returns a base name and matching segment URLs that collide with neither existing
     /// files nor queued jobs, bumping the base with " (n)" until all slots are free.
@@ -82,19 +67,11 @@ final class JobQueue: ObservableObject {
         return (base, urls(base))
     }
 
-    /// Cancels (if running) or removes a job, deleting its output files unless it
-    /// completed successfully.
+    /// Cancels (if running) and removes a job. Outputs only reach their destination when a
+    /// job succeeds (see StagedOutput), so there is never anything to delete here.
     func cancelOrRemove(_ job: Job) {
-        switch job.status {
-        case .running:
-            currentTask?.cancel()           // outputs deleted once the task unwinds
-            forget(job)
-        case .pending, .failed, .cancelled:
-            deleteOutputs(of: job)
-            forget(job)
-        case .completed:
-            forget(job)                     // keep the finished file
-        }
+        if job.status == .running { currentTask?.cancel() }
+        forget(job)
     }
 
     func clearFinished() {
@@ -142,20 +119,12 @@ final class JobQueue: ObservableObject {
             job.status = .completed
         case .cancelled:
             job.status = .cancelled
-            deleteOutputs(of: job)
         case .failed(let message):
             job.error = message
             job.status = .failed
-            deleteOutputs(of: job)
         }
 
         isRunning = false
         await processNext()
-    }
-
-    private func deleteOutputs(of job: Job) {
-        for url in job.outputs {
-            try? FileManager.default.removeItem(at: url)
-        }
     }
 }

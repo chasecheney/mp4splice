@@ -64,7 +64,7 @@ private struct JobRow: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.red)
-                .help("Cancel job and delete its output")
+                .help("Cancel job")
             } else {
                 if job.status == .completed {
                     Button { revealInFinder() } label: {
@@ -79,7 +79,7 @@ private struct JobRow: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
-                .help(job.status == .completed ? "Remove from queue" : "Remove and delete output")
+                .help("Remove from queue")
             }
         }
         .padding(.vertical, 2)

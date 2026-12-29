@@ -75,7 +75,6 @@ enum ReencodeEngine {
         }
 
         // MARK: Writer
-        try? FileManager.default.removeItem(at: outputURL)
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
 
@@ -119,74 +118,118 @@ enum ReencodeEngine {
         }
         writer.startSession(atSourceTime: range.start)
 
-        // Cancellation stops the reader/writer, which ends the pump loops promptly.
-        let readerBox = UncheckedBox(reader)
-        let writerBox = UncheckedBox(writer)
-        await withTaskCancellationHandler {
-            async let videoDone: Void = transfer(
-                UncheckedBox((videoOutput as AVAssetReaderOutput, videoInput)),
-                on: DispatchQueue(label: "reencode.video"),
-                startSeconds: range.start.seconds, totalSeconds: totalSeconds, progress: progress)
+        var pumps = [SamplePump(output: videoOutput, input: videoInput, label: "reencode.video") { pts in
+            guard totalSeconds > 0 else { return }
+            let p = min(max((pts - range.start.seconds) / totalSeconds, 0), 1)
+            Task { @MainActor in progress(p) }
+        }]
+        if let audioOutput, let audioInput {
+            pumps.append(SamplePump(output: audioOutput, input: audioInput, label: "reencode.audio"))
+        }
+        let allPumps = pumps
 
-            if let audioOutput, let audioInput {
-                async let audioDone: Void = transfer(
-                    UncheckedBox((audioOutput as AVAssetReaderOutput, audioInput)),
-                    on: DispatchQueue(label: "reencode.audio"),
-                    startSeconds: nil, totalSeconds: totalSeconds, progress: nil)
-                _ = await (videoDone, audioDone)
-            } else {
-                _ = await videoDone
+        // A failed writer stops asking for data, so without this check the pumps would wait forever.
+        let writerBox = UncheckedSendableBox(writer)
+        let watchdog = Task {
+            while !Task.isCancelled {
+                if writerBox.value.status != .writing {
+                    allPumps.forEach { $0.stop() }
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+
+        await withTaskCancellationHandler {
+            await withTaskGroup(of: Void.self) { group in
+                for pump in allPumps { group.addTask { await pump.run() } }
             }
         } onCancel: {
-            readerBox.value.cancelReading()
-            writerBox.value.cancelWriting()
+            allPumps.forEach { $0.stop() }
         }
+        watchdog.cancel()
 
-        if Task.isCancelled || reader.status == .cancelled {
+        // The pumps are idle now, so the reader and writer can be torn down safely.
+        if Task.isCancelled {
+            reader.cancelReading()
+            writer.cancelWriting()
             throw VideoError.cancelled
         }
+        if writer.status == .failed {
+            reader.cancelReading()
+            throw VideoError.exportFailed(writer.error?.localizedDescription ?? "write error")
+        }
         if reader.status == .failed {
+            writer.cancelWriting()
             throw VideoError.exportFailed(reader.error?.localizedDescription ?? "read error")
         }
         await writer.finishWriting()
-        if writer.status == .failed {
+        guard writer.status == .completed else {
             throw VideoError.exportFailed(writer.error?.localizedDescription ?? "write error")
         }
         await progress(1.0)
     }
+}
 
-    /// Wraps non-Sendable AVFoundation objects so they can cross into the
-    /// `@Sendable` media-data callback. Access is serialized onto a single queue,
-    /// so the unchecked Sendable conformance is safe in practice.
-    private struct UncheckedBox<T>: @unchecked Sendable {
-        let value: T
-        init(_ value: T) { self.value = value }
+/// Copies sample buffers from a reader output to a writer input on its own serial queue.
+/// `run()` returns when the output is exhausted, the writer rejects a sample, or `stop()` is called.
+/// Unchecked Sendable: `stopped` is lock-protected and everything else is touched only on `queue`.
+private final class SamplePump: @unchecked Sendable {
+    private let output: AVAssetReaderOutput
+    private let input: AVAssetWriterInput
+    private let queue: DispatchQueue
+    private let onSample: ((Double) -> Void)?
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    private let lock = NSLock()
+    private var stopped = false
+
+    init(output: AVAssetReaderOutput, input: AVAssetWriterInput, label: String,
+         onSample: ((Double) -> Void)? = nil) {
+        self.output = output
+        self.input = input
+        self.queue = DispatchQueue(label: label)
+        self.onSample = onSample
     }
 
-    /// Pumps sample buffers from a reader output into a writer input until exhausted.
-    private static func transfer(_ box: UncheckedBox<(AVAssetReaderOutput, AVAssetWriterInput)>,
-                                 on queue: DispatchQueue,
-                                 startSeconds: Double?,
-                                 totalSeconds: Double,
-                                 progress: (@MainActor (Double) -> Void)?) async {
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            let input = box.value.1
-            input.requestMediaDataWhenReady(on: queue) {
-                let (output, input) = box.value
-                while input.isReadyForMoreMediaData {
-                    guard let buffer = output.copyNextSampleBuffer() else {
-                        input.markAsFinished()
-                        cont.resume()
-                        return
-                    }
-                    input.append(buffer)
-                    if let progress, let startSeconds, totalSeconds > 0 {
-                        let pts = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
-                        let p = min(max((pts - startSeconds) / totalSeconds, 0), 1)
-                        Task { @MainActor in progress(p) }
-                    }
-                }
+    func run() async {
+        await withCheckedContinuation { cont in
+            queue.async {
+                self.continuation = cont
+                guard !self.isStopped else { return self.finish() }
+                self.input.requestMediaDataWhenReady(on: self.queue) { self.drain() }
             }
         }
+    }
+
+    /// Ends the pump promptly, even if the writer is not currently asking for data.
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+        queue.async { self.finish() }
+    }
+
+    private var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
+    private func drain() {
+        while continuation != nil, !isStopped, input.isReadyForMoreMediaData {
+            guard let buffer = output.copyNextSampleBuffer() else {
+                input.markAsFinished()
+                return finish()
+            }
+            // On failure the writer's status is .failed; the watchdog stops the other pump.
+            guard input.append(buffer) else { return finish() }
+            onSample?(CMSampleBufferGetPresentationTimeStamp(buffer).seconds)
+        }
+    }
+
+    private func finish() {
+        continuation?.resume()
+        continuation = nil
     }
 }

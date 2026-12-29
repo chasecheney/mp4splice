@@ -58,7 +58,7 @@ struct EncodeSettingsView: View {
                 GridRow {
                     Text("Video bitrate")
                     HStack(spacing: 8) {
-                        Slider(value: $settings.videoBitrateMbps, in: 1...150, step: 1)
+                        Slider(value: $settings.videoBitrateMbps, in: 1...400, step: 1)
                             .frame(width: 180)
                         Text("\(Int(settings.videoBitrateMbps)) Mbps")
                             .monospacedDigit()

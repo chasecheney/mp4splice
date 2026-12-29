@@ -1,8 +1,20 @@
-# MP4Splice v1.0.1
+# MP4Splice v1.0.2
 
 A native macOS app to **join** and **split** video files, built in Swift + SwiftUI on
 AVFoundation. Universal binary (Apple Silicon + Intel), no bundled binaries, no Carbon.
 A clean-room successor to the old wxWidgets/ffmpeg MP4Tools.
+
+## Fixed in 1.0.2
+- Fixed a crash when a video was loaded into the Split preview on recent macOS versions.
+- Cancelling a running re-encode no longer stalls the job queue.
+- Fixed a crash when a lossless job was cancelled just as it started.
+- Re-encoded joins now work when none of the clips has an audio track.
+- Lossless joins keep the rotation of portrait and rotated videos.
+- Re-encoded joins no longer turn some rotated clips black.
+- Failed or cancelled jobs no longer leave partial files behind, and never delete or damage a
+  file that was already at the destination.
+- Reusing the name of a finished join now replaces that file instead of failing.
+- The bitrate slider now covers the full range of recommended values.
 
 ## Highlights
 
@@ -29,7 +41,7 @@ A clean-room successor to the old wxWidgets/ffmpeg MP4Tools.
 ### Job queue
 - Add multiple join/split jobs and keep working while they run.
 - Sequential background processing with live progress, an active-job indicator on every pane,
-  cancel-and-delete, reveal-in-Finder for completed jobs, and collision-free output names.
+  cancel, reveal-in-Finder for completed jobs, and collision-free output names.
 
 ## Requirements
 - macOS 13.0 or later

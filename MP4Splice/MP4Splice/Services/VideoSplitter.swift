@@ -46,40 +46,41 @@ enum VideoSplitter {
 
         let asset = AVURLAsset(url: url)
         let timescale: CMTimeScale = 600
-        var outputs: [URL] = []
+        let outputs = segments.indices.map { index in
+            outputDir.appendingPathComponent(String(format: "%@-%02d.mp4", baseName, index + 1))
+        }
 
-        for (index, segment) in segments.enumerated() {
-            let fileName = String(format: "%@-%02d.mp4", baseName, index + 1)
-            let outURL = outputDir.appendingPathComponent(fileName)
-            try? FileManager.default.removeItem(at: outURL)
+        // Names were chosen not to collide, so never replace a file that appeared since.
+        try await StagedOutput.write(to: outputs, replacingExisting: false) { staged in
+            for (index, segment) in segments.enumerated() {
+                let outURL = staged[index]
+                let range = CMTimeRange(
+                    start: CMTime(seconds: segment.start, preferredTimescale: timescale),
+                    end: CMTime(seconds: segment.end, preferredTimescale: timescale))
 
-            let range = CMTimeRange(
-                start: CMTime(seconds: segment.start, preferredTimescale: timescale),
-                end: CMTime(seconds: segment.end, preferredTimescale: timescale))
-
-            // Spread per-segment progress across the overall bar.
-            let report: @MainActor (Double) -> Void = { p in
-                progress((Double(index) + p) / Double(segments.count))
-            }
-
-            if reencode {
-                // Explicit codec/bitrate control via AVAssetWriter (hardware-accelerated).
-                try await ReencodeEngine.encode(
-                    asset: asset, timeRange: range, to: outURL,
-                    settings: settings, progress: report)
-            } else {
-                // Lossless passthrough remux.
-                guard let session = AVAssetExportSession(
-                    asset: asset, presetName: AVAssetExportPresetPassthrough) else {
-                    throw VideoError.exportSessionUnavailable
+                // Spread per-segment progress across the overall bar.
+                let report: @MainActor (Double) -> Void = { p in
+                    progress((Double(index) + p) / Double(segments.count))
                 }
-                session.outputURL = outURL
-                session.outputFileType = .mp4
-                session.shouldOptimizeForNetworkUse = true
-                session.timeRange = range
-                try await ExportHelper.run(session, progress: report)
+
+                if reencode {
+                    // Explicit codec/bitrate control via AVAssetWriter (hardware-accelerated).
+                    try await ReencodeEngine.encode(
+                        asset: asset, timeRange: range, to: outURL,
+                        settings: settings, progress: report)
+                } else {
+                    // Lossless passthrough remux.
+                    guard let session = AVAssetExportSession(
+                        asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+                        throw VideoError.exportSessionUnavailable
+                    }
+                    session.outputURL = outURL
+                    session.outputFileType = .mp4
+                    session.shouldOptimizeForNetworkUse = true
+                    session.timeRange = range
+                    try await ExportHelper.run(session, progress: report)
+                }
             }
-            outputs.append(outURL)
         }
 
         await progress(1.0)
